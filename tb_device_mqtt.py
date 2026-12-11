@@ -182,17 +182,23 @@ class TBPublishInfo:
         else:
             return self.message_info.mid
 
-    def get(self):
+    def get(self, timeout=None):
+        """Waits up to timeout seconds (1 if None) for each message part. A wait that runs out still returns
+        TB_ERR_SUCCESS, so check is_published() on each message_info when the acknowledgement matters. For a part
+        the broker refused under fail_on_puback_error, get() returns the reason code and is_published() raises
+        RuntimeError."""
+        if timeout is None:
+            timeout = 1
         if isinstance(self.message_info, list):
             try:
                 for info in self.message_info:
-                    info.wait_for_publish(timeout=1)
+                    info.wait_for_publish(timeout=timeout)
             except Exception as e:
                 global log
                 log = logging.getLogger('tb_connection')
                 log.error("Error while waiting for publish: %s", e)
         else:
-            self.message_info.wait_for_publish(timeout=1)
+            self.message_info.wait_for_publish(timeout=timeout)
         return self.rc()
 
 
@@ -483,7 +489,8 @@ class TBDeviceMqttClient:
     def __init__(self, host, port=1883, username=None, password=None, quality_of_service=None, client_id="",
                  chunk_size=0, messages_rate_limit="DEFAULT_MESSAGES_RATE_LIMIT",
                  telemetry_rate_limit="DEFAULT_TELEMETRY_RATE_LIMIT",
-                 telemetry_dp_rate_limit="DEFAULT_TELEMETRY_DP_RATE_LIMIT", max_payload_size=8196, **kwargs):
+                 telemetry_dp_rate_limit="DEFAULT_TELEMETRY_DP_RATE_LIMIT", max_payload_size=8196,
+                 fail_on_puback_error=False, **kwargs):
         # Added for compatibility with old versions
         if kwargs.get('rate_limit') is not None or kwargs.get('dp_rate_limit') is not None:
             messages_rate_limit = messages_rate_limit if kwargs.get('rate_limit') == "DEFAULT_RATE_LIMIT" else kwargs.get('rate_limit', messages_rate_limit) # noqa
@@ -511,6 +518,7 @@ class TBDeviceMqttClient:
         self.__attr_request_number = 0
         self.__error_logged = 0
         self.max_payload_size = max_payload_size
+        self._fail_on_puback_error = fail_on_puback_error
         self.service_configuration_callback = self.on_service_configuration
         telemetry_rate_limit, telemetry_dp_rate_limit = RateLimit.get_rate_limits_by_host(self.__host,
                                                                                           telemetry_rate_limit,
@@ -584,6 +592,11 @@ class TBDeviceMqttClient:
                     self.__messages_limit_reached_set_time = self._messages_rate_limit.reach_limit()
                 if self.__datapoints_limit_reached_set_time[1] - monotonic() > self.__datapoints_limit_reached_set_time[0]:
                     self._telemetry_dp_rate_limit.reach_limit()
+            if self._fail_on_puback_error and rc.is_failure:
+                message = client._out_messages.get(mid)
+                if message is not None:
+                    # paho marks the message published right after this callback, so its waiters see this rc.
+                    message.info.rc = rc.value
         if rc.value == 0:
             if self.__messages_limit_reached_set_time[0] > 0 and self.__messages_limit_reached_set_time[1] > 0:
                 self.__messages_limit_reached_set_time = (0, 0)
