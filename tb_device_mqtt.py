@@ -100,6 +100,10 @@ class TBQoSException(Exception):
 
 
 DEFAULT_TIMEOUT = 5
+# ThingsBoard 3.8 and later answer getSessionLimits at once, older servers only with an error after their RPC
+# timeout, and other brokers never; past this many seconds the client sets rate_limits_received and keeps its
+# default limits, and the request stays registered, so an answer that comes later is still applied.
+SERVICE_CONFIGURATION_TIMEOUT = 10
 
 
 class TBSendMethod(Enum):
@@ -567,13 +571,20 @@ class TBDeviceMqttClient:
         self.__on_firmware_received = on_firmware_received
 
     def __service_loop(self):
+        deadline = None
         while not self.stopped:
             if self.__request_service_configuration_required:
                 self.request_service_configuration(self.service_configuration_callback)
+                deadline = monotonic() + SERVICE_CONFIGURATION_TIMEOUT
                 self.__request_service_configuration_required = False
             elif self.firmware_received:
                 self.__on_firmware_received(self, self.firmware_data, self.firmware_info.get(FW_VERSION_ATTR))
                 self.firmware_received = False
+            if (deadline is not None and monotonic() >= deadline and
+                    self.__is_connected and not self.rate_limits_received):
+                log.warning("No service configuration after %s s, session will use default configuration "
+                            "until the server sends one.", SERVICE_CONFIGURATION_TIMEOUT)
+                self.rate_limits_received = True
             sleep(0.05)
 
     def _on_publish(self, client, userdata, mid, rc=None, properties=None):
