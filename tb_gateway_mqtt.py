@@ -94,6 +94,11 @@ class TBGatewayMqttClient(TBDeviceMqttClient):
             gateway_rpc_topic_sub_id = int(self._subscribe_to_topic(GATEWAY_RPC_TOPIC, qos=1)[1])
             self._add_or_delete_subscription(GATEWAY_RPC_TOPIC, gateway_rpc_topic_sub_id)
 
+    def _reach_rate_limits(self):
+        self._devices_connected_through_gateway_messages_rate_limit.reach_limit()
+        self._devices_connected_through_gateway_telemetry_messages_rate_limit.reach_limit()
+        self._devices_connected_through_gateway_telemetry_datapoints_rate_limit.reach_limit()
+
     def _on_subscribe(self, client, userdata, mid, reasoncodes, properties=None, *extra_params):
         subscription = self._gw_subscriptions.get(mid)
         if subscription is not None:
@@ -167,11 +172,11 @@ class TBGatewayMqttClient(TBDeviceMqttClient):
         elif message.topic == GATEWAY_DISCONNECT_TOPIC:
             if content.get("reason"):
                 reason = content["reason"]
-                log.info("Device \"%s\" disconnected with reason %s", content["device"], content["reason"])
                 if reason == 150:  # 150 - Rate limit reached
-                    self._devices_connected_through_gateway_messages_rate_limit.reach_limit()
-                    self._devices_connected_through_gateway_telemetry_messages_rate_limit.reach_limit()
-                    self._devices_connected_through_gateway_telemetry_datapoints_rate_limit.reach_limit()
+                    log.warning("Device \"%s\" disconnected with reason %s", content["device"], content["reason"])
+                    self._on_rate_limit_reached()
+                else:
+                    log.info("Device \"%s\" disconnected with reason %s", content["device"], content["reason"])
             if self.device_disconnect_callback is not None:
                 self.device_disconnect_callback(self, content)
         else:
@@ -316,20 +321,29 @@ class TBGatewayMqttClient(TBDeviceMqttClient):
         if gateway_devices_rate_limit_config.get("messages"):
             self._devices_connected_through_gateway_messages_rate_limit.set_limit(
                 gateway_devices_rate_limit_config.get("messages"))
+            messages_limit = (gateway_devices_rate_limit_config.get("messages"), "tenant profile")
         else:
-            self._devices_connected_through_gateway_messages_rate_limit.set_limit('0:0,')
+            self._devices_connected_through_gateway_messages_rate_limit.set_limit(
+                self.__device_messages_rate_limit)
+            messages_limit = (self.__device_messages_rate_limit, "client config")
 
         if gateway_devices_rate_limit_config.get('telemetryMessages'):
             self._devices_connected_through_gateway_telemetry_messages_rate_limit.set_limit(
                 gateway_devices_rate_limit_config.get('telemetryMessages'))
+            telemetry_limit = (gateway_devices_rate_limit_config.get('telemetryMessages'), "tenant profile")
         else:
-            self._devices_connected_through_gateway_telemetry_messages_rate_limit.set_limit('0:0,')
+            self._devices_connected_through_gateway_telemetry_messages_rate_limit.set_limit(
+                self.__device_telemetry_rate_limit)
+            telemetry_limit = (self.__device_telemetry_rate_limit, "client config")
 
         if gateway_devices_rate_limit_config.get('telemetryDataPoints'):
             self._devices_connected_through_gateway_telemetry_datapoints_rate_limit.set_limit(
                 gateway_devices_rate_limit_config.get('telemetryDataPoints'))
+            telemetry_dp_limit = (gateway_devices_rate_limit_config.get('telemetryDataPoints'), "tenant profile")
         else:
-            self._devices_connected_through_gateway_telemetry_datapoints_rate_limit.set_limit('0:0,')
+            self._devices_connected_through_gateway_telemetry_datapoints_rate_limit.set_limit(
+                self.__device_telemetry_dp_rate_limit)
+            telemetry_dp_limit = (self.__device_telemetry_dp_rate_limit, "client config")
 
         gateway_limits_present = any(
             [self._devices_connected_through_gateway_messages_rate_limit.has_limit(),
@@ -342,4 +356,9 @@ class TBGatewayMqttClient(TBDeviceMqttClient):
                                          *args,
                                          **kwargs,
                                          gateway_limits_present=gateway_limits_present)
-        log.info("Current limits for devices connected through the gateway: %r", gateway_devices_rate_limit_config)
+        log.info("Current limits for devices connected through the gateway: messages: %s, telemetry messages: %s, "
+                 "telemetry data points: %s",
+                 self._devices_connected_through_gateway_messages_rate_limit.get_limit_info(messages_limit),
+                 self._devices_connected_through_gateway_telemetry_messages_rate_limit.get_limit_info(telemetry_limit),
+                 self._devices_connected_through_gateway_telemetry_datapoints_rate_limit.get_limit_info(
+                     telemetry_dp_limit))
