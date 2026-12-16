@@ -250,11 +250,14 @@ class RateLimit:
         from_dict = isinstance(rate_limit, dict)
         self.name = name
         self.percentage = percentage
+        self.source = "client config"
 
         if from_dict:
             self._no_limit = rate_limit.get('no_limit', False)
             self.percentage = rate_limit.get('percentage', percentage)
             self.name = rate_limit.get('name', name)
+            self.source = rate_limit.get('source', self.source)
+            self._rate_limit_for_log = rate_limit.get('rate_limit_for_log')
 
             rate_limits = rate_limit.get('rateLimits', {})
             for duration_str, bucket_info in rate_limits.items():
@@ -278,6 +281,7 @@ class RateLimit:
                     log.warning("Invalid bucket format for duration %s: %s", duration_str, e)
 
         else:
+            self._rate_limit_for_log = rate_limit
             clean = ''.join(c for c in rate_limit if c not in [' ', ',', ';'])
             if clean in ("", "0:0"):
                 self._no_limit = True
@@ -299,6 +303,7 @@ class RateLimit:
                     self._minimal_timeout = min(self._minimal_timeout, duration + 1)
                 except Exception as e:
                     log.warning("Invalid rate limit format '%s': %s", rate, e)
+            self._no_limit = not bool(self._rate_buckets)
 
         log.debug("Rate limit %s set to values:", self.name)
         for duration, bucket in self._rate_buckets.items():
@@ -338,11 +343,10 @@ class RateLimit:
     def has_limit(self):
         return not self._no_limit
 
-    def get_limit_info(self, applied_limit):
-        rate_limit, source = applied_limit
-        return "%s (%s)" % (rate_limit if self.has_limit() else "no limit", source)
+    def __str__(self):
+        return "%s (%s)" % (self._rate_limit_for_log if self.has_limit() else "no limit", self.source)
 
-    def set_limit(self, rate_limit, percentage=DEFAULT_RATE_LIMIT_PERCENTAGE):
+    def set_limit(self, rate_limit, percentage=DEFAULT_RATE_LIMIT_PERCENTAGE, source="client config"):
         with self.__lock:
             self._minimal_timeout = DEFAULT_TIMEOUT
             self._minimal_limit = float("inf")
@@ -350,6 +354,8 @@ class RateLimit:
             old_buckets = deepcopy(self._rate_buckets)
             self._rate_buckets = {}
             self.percentage = percentage if percentage > 0 else self.percentage
+            self._rate_limit_for_log = rate_limit
+            self.source = source
 
             clean = ''.join(c for c in rate_limit if c not in [' ', ',', ';'])
             if clean in ("", "0:0"):
@@ -427,7 +433,9 @@ class RateLimit:
             "rateLimits": rate_limits_dict,
             "name": self.name,
             "percentage": self.percentage,
-            "no_limit": self._no_limit
+            "no_limit": self._no_limit,
+            "rate_limit_for_log": self._rate_limit_for_log,
+            "source": self.source
         }
 
     @staticmethod
@@ -602,6 +610,9 @@ class TBDeviceMqttClient:
     def _on_disconnect(self, client: paho.Client, userdata, disconnect_flags, reason=None, properties=None):
         self.__is_connected = False
         with self._client._out_message_mutex:
+            own_message_rejected = (disconnect_flags.is_disconnect_packet_from_server and reason.value == 131 and
+                                    any(not message.topic.startswith("v1/gateway/")
+                                        for message in client._out_messages.values()))
             client._out_packet.clear()
             client._out_messages.clear()
         client._in_messages.clear()
@@ -618,6 +629,11 @@ class TBDeviceMqttClient:
         else:
             log.info("MQTT client was disconnected by client with reason code %s (%s) ",
                      str(result_code), reason.getName())
+        if own_message_rejected:
+            log.warning("ThingsBoard closed the connection with reason code 131 while a message was waiting for "
+                        "acknowledgement. Possible causes: rate limits of the device or the tenant exceeded, transport "
+                        "disabled by API usage limits, or a server-side processing error.")
+            TBDeviceMqttClient._reach_rate_limits(self)
         log.debug("Client: %s, user data: %s, result code: %s. Description: %s",
                   str(client), str(userdata),
                   str(result_code), reason.getName())
@@ -909,25 +925,20 @@ class TBDeviceMqttClient:
         rate_limits_config = service_config.get("rateLimits") or {}
 
         if rate_limits_config.get('messages'):
-            self._messages_rate_limit.set_limit(rate_limits_config.get('messages'))
-            messages_limit = (rate_limits_config.get('messages'), "tenant profile")
+            self._messages_rate_limit.set_limit(rate_limits_config.get('messages'), source="tenant profile")
         else:
             self._messages_rate_limit.set_limit(self.__local_messages_rate_limit)
-            messages_limit = (self.__local_messages_rate_limit, "client config")
 
         if rate_limits_config.get('telemetryMessages'):
-            self._telemetry_rate_limit.set_limit(rate_limits_config.get('telemetryMessages'))
-            telemetry_limit = (rate_limits_config.get('telemetryMessages'), "tenant profile")
+            self._telemetry_rate_limit.set_limit(rate_limits_config.get('telemetryMessages'), source="tenant profile")
         else:
             self._telemetry_rate_limit.set_limit(self.__local_telemetry_rate_limit)
-            telemetry_limit = (self.__local_telemetry_rate_limit, "client config")
 
         if rate_limits_config.get('telemetryDataPoints'):
-            self._telemetry_dp_rate_limit.set_limit(rate_limits_config.get('telemetryDataPoints'))
-            telemetry_dp_limit = (rate_limits_config.get('telemetryDataPoints'), "tenant profile")
+            self._telemetry_dp_rate_limit.set_limit(rate_limits_config.get('telemetryDataPoints'),
+                                                    source="tenant profile")
         else:
             self._telemetry_dp_rate_limit.set_limit(self.__local_telemetry_dp_rate_limit)
-            telemetry_dp_limit = (self.__local_telemetry_dp_rate_limit, "client config")
 
         if service_config.get('maxInflightMessages'):
             use_messages_rate_limit_factor = self._messages_rate_limit.has_limit()
@@ -966,9 +977,7 @@ class TBDeviceMqttClient:
         log.info("Service configuration was successfully retrieved and applied.")
         log.info("Current device limits: messages: %s, telemetry messages: %s, telemetry data points: %s, "
                  "maxPayloadSize: %r, maxInflightMessages: %r",
-                 self._messages_rate_limit.get_limit_info(messages_limit),
-                 self._telemetry_rate_limit.get_limit_info(telemetry_limit),
-                 self._telemetry_dp_rate_limit.get_limit_info(telemetry_dp_limit),
+                 self._messages_rate_limit, self._telemetry_rate_limit, self._telemetry_dp_rate_limit,
                  service_config.get('maxPayloadSize'), service_config.get('maxInflightMessages'))
         self.rate_limits_received = True
 
