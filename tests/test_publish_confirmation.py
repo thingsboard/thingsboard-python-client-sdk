@@ -23,7 +23,7 @@ from paho.mqtt.client import MQTTMessageInfo
 from paho.mqtt.packettypes import PacketTypes
 
 from tb_device_mqtt import TBDeviceMqttClient, TBPublishInfo, TELEMETRY_TOPIC
-from tb_gateway_mqtt import TBGatewayMqttClient, GATEWAY_TELEMETRY_TOPIC
+from tb_gateway_mqtt import TBGatewayMqttClient, GATEWAY_ATTRIBUTES_REQUEST_TOPIC, GATEWAY_TELEMETRY_TOPIC
 
 
 def read_varint(stream):
@@ -166,6 +166,14 @@ class PublishConfirmationTests(unittest.TestCase):
         client = self.connect(peer, TBGatewayMqttClient("127.0.0.1", peer.port, "token",
                                                         fail_on_puback_error=True))
         self.assertEqual(135, client.gw_send_telemetry("Device A", {"temperature": 21}).get())
+
+    def test_gateway_refused_attribute_request_fails_when_enabled(self):
+        # The gateway client handles 0x83 on an attribute request itself, before the device client's handler.
+        peer = MqttPeer(GATEWAY_ATTRIBUTES_REQUEST_TOPIC, 0x83)
+        client = self.connect(peer, TBGatewayMqttClient("127.0.0.1", peer.port, "token",
+                                                        fail_on_puback_error=True))
+        info = client.gw_request_shared_attributes("Device A", ["mode"], lambda *args: None)
+        self.assertEqual(131, info.get())
 
 
 if __name__ == "__main__":
