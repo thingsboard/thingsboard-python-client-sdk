@@ -200,7 +200,10 @@ class TBPublishInfo:
             except Exception as e:
                 global log
                 log = logging.getLogger('tb_connection')
-                log.error("Error while waiting for publish: %s", e)
+                if isinstance(info.rc, int) and info.rc >= 128:
+                    log.debug("ThingsBoard refused the message with reason code %s", info.rc)
+                else:
+                    log.error("Error while waiting for publish: %s", e)
         else:
             self.message_info.wait_for_publish(timeout=timeout)
         return self.rc()
@@ -654,7 +657,7 @@ class TBDeviceMqttClient:
             log.warning("MQTT client was disconnected by server with reason code %s (%s) ",
                      str(result_code), reason.getName())
         else:
-            log.info("MQTT client was disconnected by client with reason code %s (%s) ",
+            log.info("MQTT connection was closed by the client or lost with reason code %s (%s) ",
                      str(result_code), reason.getName())
         if own_message_rejected:
             log.warning("ThingsBoard closed the connection with reason code 131 while a message was waiting for "
@@ -1047,13 +1050,15 @@ class TBDeviceMqttClient:
                 timeout = max(timeout, 180) + 10
             if int(monotonic()) >= timeout + start_time:
                 if message_rate_limit_check:
-                    log.warning("Timeout while waiting for rate limit for messages to be released! Rate limit: %r:%r",
-                                message_rate_limit_check,
-                                message_rate_limit_check)
+                    log.warning("Timeout while waiting for \"%s\" to be released, the message was not sent! "
+                                "Rate limit: %s",
+                                message_rate_limit.name,
+                                message_rate_limit)
                 elif datapoints_rate_limit_check:
-                    log.warning("Timeout while waiting for rate limit for data points to be released! Rate limit: %r:%r",
-                                datapoints_rate_limit_check,
-                                datapoints_rate_limit_check)
+                    log.warning("Timeout while waiting for \"%s\" to be released, the message was not sent! "
+                                "Rate limit: %s",
+                                dp_rate_limit.name,
+                                dp_rate_limit)
                 return TBPublishInfo(paho.MQTTMessageInfo(None))
             if not log_posted and limit_reached_check:
                 if log.isEnabledFor(logging.DEBUG):
